@@ -3,13 +3,18 @@ name: Publish to npm
 # Verified community nodes must be published from a GitHub action with a
 # provenance statement -- mandatory since 1 May 2026. n8n will not accept a
 # package published from a laptop, so this workflow is the only publish path.
+#
+# It publishes by npm's trusted publishing: npmjs.com trusts this workflow
+# (the package's Settings > Trusted Publisher: personyze / n8n-nodes-personyze /
+# publish.yml), so no token is involved and none can expire. Up to 0.2.1 it
+# published with an NPM_TOKEN secret; npm's write tokens are short-lived.
 on:
   release:
     types: [published]
 
 permissions:
   contents: read
-  id-token: write # required for npm provenance
+  id-token: write # how npm recognises this workflow (trusted publishing, provenance)
 
 jobs:
   publish:
@@ -20,11 +25,11 @@ jobs:
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
+      # Trusted publishing needs npm 11.5.1 or later; Node 22 comes with npm 10.
+      - run: npm install -g npm@latest
       - run: npm ci
       - run: npm run build
       - run: npm run lint
       - run: npx @n8n/scan-community-package n8n-nodes-personyze
         continue-on-error: true
       - run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

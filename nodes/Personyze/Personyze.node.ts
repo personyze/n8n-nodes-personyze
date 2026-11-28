@@ -1,10 +1,12 @@
 import type {
 	IExecuteSingleFunctions,
 	IHttpRequestOptions,
+	IN8nHttpFullResponse,
+	INodeExecutionData,
 	INodeType,
 	INodeTypeDescription,
 } from 'n8n-workflow';
-import { NodeConnectionTypes } from 'n8n-workflow';
+import { NodeConnectionTypes, NodeOperationError } from 'n8n-workflow';
 
 /**
  * Personyze puts `where`, `order_by` and `limit` in the URL PATH, not the query
@@ -60,6 +62,76 @@ async function sendInteraction(
 
 	requestOptions.body = [command];
 	return requestOptions;
+}
+
+/**
+ * Visitor > Delete erases a person the way Settings > Data & privacy > Visitor
+ * requests does, through `POST /privacy-delete`. Up to 0.2.1 it called
+ * `DELETE /users/where/…`, which deletes the profile row and nothing else.
+ *
+ * `by` follows "Find Visitor By": `email` matches the profiles whose address it
+ * is, never a CRM ID that happens to be the same text; `user_id` that one
+ * visitor (a signed number, often negative). Every current match is deleted.
+ */
+async function sendPrivacyDelete(
+	this: IExecuteSingleFunctions,
+	requestOptions: IHttpRequestOptions,
+): Promise<IHttpRequestOptions> {
+	const keyType = this.getNodeParameter('keyType') as string;
+	const keyValue = this.getNodeParameter('keyValue') as string | number;
+	requestOptions.body = {
+		q: String(keyValue ?? '').trim(),
+		by: keyType === 'user_id' ? 'user_id' : 'email',
+	};
+	return requestOptions;
+}
+
+type ReceiptLine = { store?: string; label?: string; count?: number; kept?: string };
+
+/**
+ * The deletion's receipt as the item. `rows_affected` keeps the key and the
+ * meaning it had (profiles deleted), so workflows that read it keep working.
+ *
+ * A deletion that ran out of time (a person with years of visits) has deleted
+ * part of the person and logged it. Reporting that as success would hide the
+ * rest, so it fails the item, naming what is left; running it again finishes.
+ */
+async function deleteReceipt(
+	this: IExecuteSingleFunctions,
+	_items: INodeExecutionData[],
+	response: IN8nHttpFullResponse,
+): Promise<INodeExecutionData[]> {
+	const receipt = (response.body ?? {}) as {
+		userIds?: Array<string | number>; // text: answered so (Personyze-Id-Format, the credentials), 64-bit
+		deleted?: ReceiptLine[];
+		kept?: ReceiptLine[];
+		notReached?: string[];
+		unfinished?: string[];
+		requestId?: number;
+	};
+	const unfinished = Array.isArray(receipt.unfinished) ? receipt.unfinished : [];
+	if (unfinished.length) {
+		throw new NodeOperationError(
+			this.getNode(),
+			`Personyze ran out of time before deleting all of this person's data (${unfinished.join(', ')})`,
+			{ description: 'What it deleted is gone and logged. Run the node again to delete the rest.' },
+		);
+	}
+	const deleted = Array.isArray(receipt.deleted) ? receipt.deleted : [];
+	const profile = deleted.find((line) => line.store === 'profile');
+	return [
+		{
+			json: {
+				rows_affected: Number(profile?.count) || 0,
+				visitor_ids: receipt.userIds ?? [],
+				// The stores that held something; the API lists every store it looked in.
+				deleted: deleted.filter((line) => Number(line.count) > 0),
+				kept: (receipt.kept ?? []).filter((line) => Number(line.count) > 0),
+				not_reached: receipt.notReached ?? [],
+				request_id: receipt.requestId ?? 0,
+			},
+		},
+	];
 }
 
 /**
@@ -133,13 +205,12 @@ export class Personyze implements INodeType {
 						name: 'Delete',
 						value: 'delete',
 						action: 'Delete a visitor',
-						description: 'Permanently delete a visitor. There is no way back.',
+						description:
+							"Permanently delete a person's data: their profile and everything recorded about them. Logged in your account.",
 						routing: {
-							request: {
-								method: 'DELETE',
-								url: `=/users/where/{{ $parameter["keyType"] }}={{ ${ENCODE}($parameter["keyValue"]) }}`,
-							},
-							output: { postReceive: [{ type: 'setKeyValue', properties: { rows_affected: '={{ $response.body }}' } }] },
+							request: { method: 'POST', url: '/privacy-delete' },
+							send: { preSend: [sendPrivacyDelete] },
+							output: { postReceive: [deleteReceipt] },
 						},
 					},
 					{
@@ -185,6 +256,14 @@ export class Personyze implements INodeType {
 				default: '',
 				required: true,
 				displayOptions: { show: { resource: ['visitor'], operation: ['update', 'delete'] } },
+			},
+			{
+				displayName:
+					'Every visitor matching this value is deleted, as Settings > Data & privacy > Visitor requests deletes them: the profile, visits, events, form and survey answers, chats, reviews, emails sent and list memberships. Kept: the address goes on your suppression list so the person is never emailed again, and orders and meeting bookings stay in your reports with the personal details removed. Each request is logged under Visitor requests. This cannot be undone.',
+				name: 'deleteNotice',
+				type: 'notice',
+				default: '',
+				displayOptions: { show: { resource: ['visitor'], operation: ['delete'] } },
 			},
 			{
 				displayName: 'Filter By',
@@ -621,10 +700,12 @@ export class Personyze implements INodeType {
 			{
 				displayName: 'Visitor ID',
 				name: 'eventUserId',
-				type: 'number',
-				default: 0,
+				// Text: a visitor ID is up to 19 digits (64-bit visitor IDs, 2026-11-17), which a number parameter rounds past
+				// 2^53 to somebody else's before the request is sent.
+				type: 'string',
+				default: '',
 				description:
-					'Restrict to one visitor. This column is not indexed on the events table, so the API serves it in pages of 50 at most.',
+					'Restrict to one visitor - map it as it came from Personyze (visitor IDs can be 64-bit numbers). This column is not indexed on the events table, so the API serves it in pages of 50 at most.',
 				displayOptions: { show: { resource: ['event'], operation: ['getAll'] } },
 			},
 			{
@@ -646,7 +727,7 @@ export class Personyze implements INodeType {
 				displayOptions: { show: { resource: ['event'], operation: ['getAll'] } },
 				routing: {
 					request: {
-						url: `=/events{{ $parameter["eventUserId"] || $parameter["containerId"] ? "/where/" : "" }}{{ $parameter["eventUserId"] ? "user_id=" + $parameter["eventUserId"] : "" }}{{ $parameter["eventUserId"] && $parameter["containerId"] ? "&" : "" }}{{ $parameter["containerId"] ? "container_id=" + $parameter["containerId"] : "" }}/order_by/id/limit/0,{{ Math.min($value, 50) }}`,
+						url: `=/events{{ $parameter["eventUserId"] || $parameter["containerId"] ? "/where/" : "" }}{{ $parameter["eventUserId"] ? "user_id=" + encodeURIComponent($parameter["eventUserId"]) : "" }}{{ $parameter["eventUserId"] && $parameter["containerId"] ? "&" : "" }}{{ $parameter["containerId"] ? "container_id=" + $parameter["containerId"] : "" }}/order_by/id/limit/0,{{ Math.min($value, 50) }}`,
 					},
 				},
 			},
